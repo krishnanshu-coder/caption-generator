@@ -1,6 +1,6 @@
 [build]
-builder = "nixpacks"
+buildCommand = "cd server && npm install"
 
 [deploy]
-startCommand = "cd server && npm install && npm start"
+startCommand = "cd server && node index.js"
 restartPolicyType = "on_failure"
