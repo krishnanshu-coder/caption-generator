@@ -6,21 +6,47 @@ const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
 const FormData = require('form-data');
+const rateLimit = require('express-rate-limit'); // Added for safety
+const cron = require('node-cron');               // Added for auto-cleanup
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.use(cors());
 app.use(express.json());
-app.use(express.static('../public'));
 
-// File upload setup
+// Serving the static frontend assets from '../public' directory relative to /server
+app.use(express.static(path.join(__dirname, '../public')));
+
+// Ensure dynamic 'uploads/' folder structure exists inside the server folder
+const uploadsDir = path.join(__dirname, 'uploads');
+if (!fs.existsSync(uploadsDir)) {
+  fs.mkdirSync(uploadsDir);
+}
+
+// File upload configuration using the dynamic path
 const upload = multer({
-  dest: 'uploads/',
+  dest: 'server/uploads/', // Local path backup fallback
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, uploadsDir),
+    filename: (req, file, cb) => cb(null, Date.now() + path.extname(file.originalname))
+  }),
   limits: { fileSize: 200 * 1024 * 1024 } // 200MB limit
 });
 
 const ASSEMBLYAI_KEY = process.env.ASSEMBLYAI_API_KEY;
+
+// 1. Rate Limiting Setup (Protects your free credits from being spammed)
+const uploadLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15-minute window
+  max: 20, // Limit each IP to 20 video uploads per window
+  message: { 
+    success: false, 
+    error: "Too many caption requests from this IP. Please try again after 15 minutes." 
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
 
 // STEP 1: Upload video to AssemblyAI
 async function uploadToAssemblyAI(filePath) {
@@ -112,8 +138,8 @@ function wordsToVTT(words, style) {
   return 'WEBVTT\n\n' + srt.replace(/,(\d{3})/g, '.$1');
 }
 
-// Main API endpoint
-app.post('/api/generate-captions', upload.single('video'), async (req, res) => {
+// Main API endpoint with the rate limiter attached
+app.post('/api/generate-captions', uploadLimiter, upload.single('video'), async (req, res) => {
   const filePath = req.file?.path;
 
   try {
@@ -121,6 +147,10 @@ app.post('/api/generate-captions', upload.single('video'), async (req, res) => {
     const styleOptions = JSON.parse(style);
 
     console.log(`Processing video in ${language}...`);
+
+    if (!filePath) {
+      return res.status(400).json({ success: false, error: "No video file uploaded." });
+    }
 
     // Upload & transcribe
     const uploadUrl = await uploadToAssemblyAI(filePath);
@@ -131,8 +161,8 @@ app.post('/api/generate-captions', upload.single('video'), async (req, res) => {
     const srtContent = wordsToSRT(words, styleOptions);
     const vttContent = wordsToVTT(words, styleOptions);
 
-    // Cleanup
-    fs.unlinkSync(filePath);
+    // Immediate cleanup after generation completes successfully
+    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
 
     res.json({
       success: true,
@@ -148,6 +178,23 @@ app.post('/api/generate-captions', upload.single('video'), async (req, res) => {
     console.error('Error:', error.message);
     res.status(500).json({ success: false, error: error.message });
   }
+});
+
+// 2. File Cleanup Cron Job (Runs every hour to keep memory footprint free)
+cron.schedule('0 * * * *', () => {
+  fs.readdir(uploadsDir, (err, files) => {
+    if (err) return console.error("Error reading uploads path:", err);
+    files.forEach(file => {
+      const filePath = path.join(uploadsDir, file);
+      fs.stat(filePath, (err, stats) => {
+        if (err) return;
+        // Delete files older than 30 minutes to safeguard disk limits
+        if (Date.now() - stats.mtimeMs > 1800000) {
+          fs.unlink(filePath, () => console.log(`Deleted residual file: ${file}`));
+        }
+      });
+    });
+  });
 });
 
 app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
