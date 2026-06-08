@@ -1,6 +1,10 @@
 [build]
-buildCommand = "cd server && npm install"
+builder = "NIXPACKS"
+
+[phases.setup]
+nixPkgs = ["...", "ffmpeg"]
 
 [deploy]
-startCommand = "cd server && node index.js"
-restartPolicyType = "on_failure"
+# Tells Railway to run the application from inside the server folder
+watchPatterns = ["server/**"]
+startCommand = "cd server && npm start"
